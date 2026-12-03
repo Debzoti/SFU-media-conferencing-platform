@@ -9,6 +9,7 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - SERVER_URL=http://localhost:3000
+      - ANNOUNCED_IP=127.0.0.1
       - LOG_LEVEL=debug
     volumes:
       # Mount source code for development (optional, remove for production)

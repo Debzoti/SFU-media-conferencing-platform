@@ -29,7 +29,7 @@ export function buildVideoSdp(videoRtpPort: number, consumer : mediasoupTypes.Co
      'c=IN IP4 127.0.0.1',
      't=0 0',
      `m=video ${videoRtpPort} RTP/AVP ${payloadType}`,
-     `a=rtpmap:${payloadType} ${videoCodec}/${clockRate}`,
+     `a=rtpmap:${payloadType} ${videoCodec.split('/')[1]}/${clockRate}`,  // rtpmap takes <encoding>/<clock> — 'video/VP8' parses as encoding 'video' → unknown codec
      'a=recvonly',
    ].join('\r\n') + '\r\n';
   
@@ -182,6 +182,9 @@ export class StreamManager implements RoomHlsPipeline {
             transcoder = new HLSTranscoder(ffmpegConfig);
             const ffmpegProcess = transcoder.spawn();
             await rtpConsumer.resume();
+            await rtpConsumer.requestKeyFrame().catch(() => {
+                log.warn({ roomId }, 'keyframe request failed (producer may be closed)');
+            });
 
             this.sessions.set(roomId, {
                 roomId: roomId,
