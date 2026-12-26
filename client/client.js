@@ -4,6 +4,9 @@ import * as mediasoupClient from 'mediasoup-client';
 const localVideo = document.getElementById("localVideo");
 const button = document.getElementById("joinBtn");
 const remoteVideo = document.getElementById("remoteVideo");
+// Phase B grid: one tile per peer lives in #remoteGrid, so the old single
+// remote element is unused. Hidden from JS so HTML stays untouched.
+remoteVideo.hidden = true;
 
 // Store variables
 let localStream = null;
@@ -16,6 +19,66 @@ let videoProducer = null;
 let audioProducer = null;
 let consumers = new Map();
 let requestedProducers = new Set(); // producerIds we've already asked to consume (avoids duplicates)
+
+// ─── STATE ───────────────────────────────────────────────────────────
+// peers: Map<peerId, { id, name, videoEl, stream: MediaStream, consumers: [] }>
+// RULE: the Map is the source of truth. Events write peers; renderTiles()
+// projects peers → DOM. Never touch a tile without the Map knowing.
+const peers = new Map();
+// A peer owns one transport-level producer per track (video + audio), so the
+// server only tells us producer ids. This map routes a createConsumerResponse
+// back to the peer record that owns that producer.
+const producerToPeer = new Map();
+const grid = document.getElementById('remoteGrid') || (() => { const d = document.createElement('div'); d.id = 'remoteGrid'; document.body.appendChild(d); return d; })();
+
+// ─── VIEW ─────────────────────────────────────────────────────────────
+// Style for the grid, injected once (guarded) so we do not need to touch
+// public/index.html for the layout.
+function injectGridStyles() {
+  if (document.getElementById('remoteGridStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'remoteGridStyle';
+  style.textContent = `
+    #remoteGrid { display: flex; flex-wrap: wrap; gap: 8px; }
+    .tile { border: 1px solid #444; padding: 4px; }
+    .tile video { width: 320px; background: #000; }
+  `;
+  document.head.appendChild(style);
+}
+
+// renderTiles: create tiles for peers that have none. Idempotent — calling
+// it twice with the same state must change nothing. (Removal is step 3.)
+function renderTiles() {
+  injectGridStyles();
+
+  for (const [, peer] of peers) {
+    if (!peer.videoEl) {
+      const tile = document.createElement('div');
+      tile.className = 'tile';
+
+      const label = document.createElement('div');
+      label.textContent = peer.name;
+
+      const videoEl = document.createElement('video');
+      videoEl.autoplay = true;
+      videoEl.playsInline = true;
+      // muted now = kills the autoplay-block trap we fought tonight
+      videoEl.muted = true;
+
+      tile.appendChild(label);
+      tile.appendChild(videoEl);
+      grid.appendChild(tile);
+
+      peer.videoEl = videoEl;
+    }
+
+    // Sync from state: covers tracks added to peer.stream after the tile was made.
+    if (peer.videoEl.srcObject !== peer.stream) {
+      peer.videoEl.srcObject = peer.stream;
+    }
+  }
+}
+// ─── /VIEW ────────────────────────────────────────────────────────────
 
 button.addEventListener("click", async () => {
     const roomId = document.getElementById("roomInput").value;
@@ -30,7 +93,7 @@ button.addEventListener("click", async () => {
     button.textContent = "Joining...";
 
     try {
-        localStream = await navigator.mediaDevices.getUserMedia({ 
+        localStream = await navigator.mediaDevices.getUserMedia({  //one mediastream for all remote peers ?? need to chnage the logic 
             video: true, 
             audio: true 
         });
@@ -119,9 +182,29 @@ async function handleMessage(data) {
             hideHLSNotification();
             break;
 
-        case "userDisconnected":
+        case "userDisconnected": {
             console.log("👋 User disconnected:", data.socketId);
+
+            // Remove the peer everywhere: consumers, both maps, the DOM tile.
+            const peer = peers.get(data.socketId);
+            if (peer) {
+                peer.consumers.forEach(c => {
+                    try { c.close(); consumers.delete(c.id); } catch {}
+                });
+                for (const [pid, owner] of producerToPeer) {
+                    if (owner === data.socketId) {
+                        producerToPeer.delete(pid);
+                        requestedProducers.delete(pid);
+                    }
+                }
+                if (peer.videoEl) {
+                    (peer.videoEl.closest('.tile') || peer.videoEl).remove();
+                }
+                peers.delete(data.socketId);
+            }
+            // TODO(step4): handle server "consumerClosed" when implemented
             break;
+        }
 
         case "error":
             console.error("❌ Server error:", data.message);
@@ -287,6 +370,20 @@ async function handleNewProducer(data) {
     if (requestedProducers.has(producerId)) return;
     requestedProducers.add(producerId);
 
+    // Route the future createConsumerResponse to this peer, and make sure the
+    // peer record exists. Reuse the existing record when there is one (the
+    // second track of the same peer must not wipe the first tile/stream).
+    producerToPeer.set(producerId, producerSocketId);
+    peers.set(producerSocketId, peers.get(producerSocketId) || {
+        id: producerSocketId,
+        name: '(peer)',
+        videoEl: null,
+        stream: new MediaStream(),
+        consumers: []
+    });
+
+    renderTiles();
+
     ws.send(JSON.stringify({
         type: "createConsumer",
         recvTransport: recvTransport.id,
@@ -298,6 +395,14 @@ async function handleNewProducer(data) {
 async function handleConsumerCreated(consumerInfo) {
     const { id, producerId, kind, rtpParameters } = consumerInfo;
 
+    // Every track of a peer lands on that peer's own MediaStream / tile.
+    const peerId = producerToPeer.get(producerId);
+    const peer = peers.get(peerId);
+    if (!peer) {
+        console.error("❌ No peer record for producer:", producerId);
+        return;
+    }
+
     try {
         const consumer = await recvTransport.consume({
             id,
@@ -306,18 +411,16 @@ async function handleConsumerCreated(consumerInfo) {
             rtpParameters
         });
 
+        peer.consumers.push(consumer);
         consumers.set(consumer.id, consumer);
 
-        const { track } = consumer;
-        
-        if (!remoteVideo.srcObject) {
-            remoteVideo.srcObject = new MediaStream();
-        }
+        peer.stream.addTrack(consumer.track);
+        renderTiles();
 
-        remoteVideo.srcObject.addTrack(track);
-        await remoteVideo.play();
+        const p = peer.videoEl.play();
+        if (p?.catch) p.catch(e => console.warn('autoplay blocked for', peerId, e.name));
 
-        console.log(`✅ ${kind} consumer created and track added:`, consumer.id);
+        console.log(`✅ ${kind} consumer created for ${peerId}, track added:`, consumer.id);
 
     } catch (error) {
         console.error("❌ Error consuming:", error);
