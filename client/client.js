@@ -31,6 +31,19 @@ const peers = new Map();
 const producerToPeer = new Map();
 const grid = document.getElementById('remoteGrid') || (() => { const d = document.createElement('div'); d.id = 'remoteGrid'; document.body.appendChild(d); return d; })();
 
+// create-or-update a peer record — names may arrive BEFORE producers (allUsers /
+// roomInfo), and producers may arrive with no name yet: last name wins.
+function ensurePeer(id, name) {
+  const existing = peers.get(id);
+  if (existing) {
+    if (name) existing.name = name;
+    return existing;
+  }
+  const p = { id, name: name || '(peer)', videoEl: null, labelEl: null, stream: new MediaStream(), consumers: [] };
+  peers.set(id, p);
+  return p;
+}
+
 // ─── VIEW ─────────────────────────────────────────────────────────────
 // Style for the grid, injected once (guarded) so we do not need to touch
 // public/index.html for the layout.
@@ -40,14 +53,20 @@ function injectGridStyles() {
   style.id = 'remoteGridStyle';
   style.textContent = `
     #remoteGrid { display: flex; flex-wrap: wrap; gap: 8px; }
-    .tile { border: 1px solid #444; padding: 4px; }
-    .tile video { width: 320px; background: #000; }
+    .tile { border: 1px solid #444; padding: 4px; flex: 1 1 280px; max-width: 480px; }
+    .tile .label { font-size: 13px; padding: 2px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tile video { width: 100%; aspect-ratio: 4 / 3; background: #000; display: block; }
+    .tile.off video { opacity: 0.25; }
+    .tile.off .label::after { content: ' \u{1F4F7} camera off'; color: #999; }
   `;
   document.head.appendChild(style);
 }
 
-// renderTiles: create tiles for peers that have none. Idempotent — calling
-// it twice with the same state must change nothing. (Removal is step 3.)
+// renderTiles: project peers → DOM. Creation is guarded by !peer.videoEl
+// (idempotent); the sync phase below updates anything that can CHANGE
+// without changing existence (name, camera-off, srcObject). Without the
+// sync phase the view could only ever learn about arrivals, never edits —
+// which is exactly the gap React's re-render erases.
 function renderTiles() {
   injectGridStyles();
 
@@ -57,7 +76,7 @@ function renderTiles() {
       tile.className = 'tile';
 
       const label = document.createElement('div');
-      label.textContent = peer.name;
+      label.className = 'label';
 
       const videoEl = document.createElement('video');
       videoEl.autoplay = true;
@@ -70,12 +89,19 @@ function renderTiles() {
       grid.appendChild(tile);
 
       peer.videoEl = videoEl;
+      peer.labelEl = label;
     }
 
-    // Sync from state: covers tracks added to peer.stream after the tile was made.
+    // ── sync: state may have changed after the tile was created ──
     if (peer.videoEl.srcObject !== peer.stream) {
       peer.videoEl.srcObject = peer.stream;
     }
+    if (peer.labelEl && peer.labelEl.textContent !== peer.name) {
+      peer.labelEl.textContent = peer.name;               // 5a: late names update
+    }
+    const hasVideo = peer.stream.getVideoTracks().some(t => t.readyState === 'live');
+    const tile = peer.videoEl.closest('.tile');
+    if (tile) tile.classList.toggle('off', !hasVideo);    // 5b: camera-off style
   }
 }
 // ─── /VIEW ────────────────────────────────────────────────────────────
@@ -100,6 +126,11 @@ button.addEventListener("click", async () => {
         
         localVideo.srcObject = localStream;
         await localVideo.play();
+
+        // ── 5a self-view in the grid: your own tile, echo-safe (stays muted) ──
+        const self = ensurePeer('self', 'you');
+        self.stream = localStream;
+        renderTiles();
 
         ws = new WebSocket("ws://localhost:3000");
 
@@ -138,8 +169,17 @@ button.addEventListener("click", async () => {
 
 async function handleMessage(data) {
     switch (data.type) {
+        case "allUsers": {
+            console.log("👥 Existing users:", data.users);
+            for (const u of data.users) ensurePeer(u.id, u.name);
+            renderTiles();
+            break;
+        }
+
         case "roomInfo":
             console.log("🏠 Room info received:", data.roomInfo);
+            for (const u of (data.roomInfo.users || [])) ensurePeer(u.id, u.name);
+            renderTiles();
             await initializeMediasoup();
             break;
 
@@ -203,6 +243,27 @@ async function handleMessage(data) {
                 peers.delete(data.socketId);
             }
             // TODO(step4): handle server "consumerClosed" when implemented
+            break;
+        }
+
+        // producer died but the peer is still in the room: drop ONE track,keep the tile.
+        case "consumerClosed": {
+            console.log("🚪 consumerClosed:", data.consumerId);
+            let hit = null;
+            for (const [pid, p] of peers) {
+                const c = p.consumers.find(cc => cc.id === data.consumerId);
+                if (c) { hit = { pid, p, c }; break; }
+            }
+            if (hit) {
+                const { p: peer, c: consumer } = hit;
+                try { consumer.close(); } catch {}
+                consumers.delete(consumer.id);
+                peer.consumers = peer.consumers.filter(cc => cc.id !== consumer.id);
+                if (consumer.track) {
+                    try { peer.stream.removeTrack(consumer.track); } catch {}
+                }
+                console.log("track removed, tile kept:", hit.pid);
+            }
             break;
         }
 
@@ -374,13 +435,8 @@ async function handleNewProducer(data) {
     // peer record exists. Reuse the existing record when there is one (the
     // second track of the same peer must not wipe the first tile/stream).
     producerToPeer.set(producerId, producerSocketId);
-    peers.set(producerSocketId, peers.get(producerSocketId) || {
-        id: producerSocketId,
-        name: '(peer)',
-        videoEl: null,
-        stream: new MediaStream(),
-        consumers: []
-    });
+    // own stream is shown muted (no echo); remote peers unmuted in handleConsumerCreated
+    ensurePeer(producerSocketId, producerSocketId === ws.id ? 'you' : undefined);
 
     renderTiles();
 
@@ -417,6 +473,7 @@ async function handleConsumerCreated(consumerInfo) {
         peer.stream.addTrack(consumer.track);
         renderTiles();
 
+        peer.videoEl.muted = false; // remote peers: audio on
         const p = peer.videoEl.play();
         if (p?.catch) p.catch(e => console.warn('autoplay blocked for', peerId, e.name));
 
@@ -442,6 +499,13 @@ function cleanup() {
     consumers.forEach(consumer => consumer.close());
     consumers.clear();
     requestedProducers.clear();
+
+    // local leave: the mirror must not outlive the room — clear every tile and map
+    for (const p of peers.values()) {
+        if (p.videoEl) (p.videoEl.closest('.tile') || p.videoEl).remove();
+    }
+    peers.clear();
+    producerToPeer.clear();
 
     if (sendTransport) {
         sendTransport.close();

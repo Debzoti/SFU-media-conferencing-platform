@@ -199,12 +199,16 @@ const log = childLogger('signalling');
                     const {recvTransport,producerId, rtpCapabilities} = JSON.parse(parsedData);
                     log.info({ producerId, recvTransport }, 'Consumer request');
                     try{
-                        const consumer =await consumerManager.createConsumer( recvTransport, producerId, rtpCapabilities);
-                        log.info({ consumerId: (consumer).id, producerId }, 'Consumer created');
+                      const { consumer, info } = await consumerManager.createConsumer(recvTransport, producerId, rtpCapabilities);
+                      consumer.on('producerclose', () => {
+                            if (ws.readyState === WebSocket.OPEN)
+                                ws.send(JSON.stringify({ type: 'consumerClosed', consumerId: info.id }));
+                      });
+                        log.info({ consumerId: info.id, producerId }, 'Consumer created');
                         ws.send(
                             JSON.stringify({
                                 type: 'createConsumerResponse',
-                                payload: consumer
+                                payload: info
                             })
                         );
                     }catch(err:any){

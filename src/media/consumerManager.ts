@@ -51,15 +51,19 @@ export class ConsumerManager{
   
       log.info({ consumerId: consumer.id, transportId: recvTransport.id }, 'Consumer created');
   
-      return {
+      // consumer = the LIVE mediasoup object (for listeners, never serialized);
+      // info     = the plain wire payload (JSON.stringify-able, sent to the client).
+      // JSON.stringify of a live Consumer yields {} — its fields are private class
+      // state, not enumerable properties.
+      return { consumer, info: {
           id: consumer.id,
           producerId: consumer.producerId,
           kind: consumer.kind,
           rtpParameters: consumer.rtpParameters,
           type: consumer.type,
           producerPaused: consumer.producerPaused,
+        }
       };
-  
-  
+   
   }
 }
